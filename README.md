@@ -16,6 +16,12 @@ sharplay*  (undescribed)                         ↑3     13:52
 ## Install
 
 ```sh
+nix profile install .
+```
+
+For development, run `nix develop`, or install directly with Cargo:
+
+```sh
 cargo install --path .
 ```
 
