@@ -2,7 +2,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "uberstat";
-  version = "0.4.0";
+  version = "0.5.0";
 
   src = lib.fileset.toSource {
     root = ./.;
@@ -13,7 +13,7 @@ rustPlatform.buildRustPackage {
       ./src
     ];
   };
-  cargoHash = "sha256-j6gp2e3leC9RhSl7jn+Ywaw4aGTr+1q+peYWqGy6VIM=";
+  cargoHash = "sha256-H4QT6f/6xnVpcqdn10aXfMXex/35+/WFXZCs1YbigOE=";
 
   meta = {
     description = "Fast, Jujutsu-first workspace status dashboard";

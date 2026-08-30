@@ -18,7 +18,7 @@ use jj_lib::git::{
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::matchers::{EverythingMatcher, NothingMatcher};
 use jj_lib::ref_name::{RefName, RemoteRefSymbol};
-use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use jj_lib::repo::{ReadonlyRepo, Repo};
 use jj_lib::repo_path::RepoPath;
 use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
 use jj_lib::settings::UserSettings;
@@ -84,7 +84,7 @@ struct Project {
     local_changes: usize,
     divergent_changes: usize,
     behind_main: Option<usize>,
-    fetch_failed: bool,
+    fetch_error: Option<String>,
     error: Option<String>,
 }
 
@@ -104,7 +104,7 @@ impl Project {
             local_changes: 0,
             divergent_changes: 0,
             behind_main: None,
-            fetch_failed: false,
+            fetch_error: None,
             error: Some(format!("{error:#}")),
         }
     }
@@ -245,7 +245,7 @@ async fn inspect_project(
     let working_copy_factories = default_working_copy_factories();
     let mut workspace = Workspace::load(settings, path, &factories, &working_copy_factories)
         .with_context(|| format!("load jj workspace {}", path.display()))?;
-    let mut repo = workspace
+    let repo = workspace
         .repo_loader()
         .load_at_head()
         .await
@@ -268,7 +268,8 @@ async fn inspect_project(
         .find(|remote| remote.as_str() == "origin")
         .or_else(|| remotes.first())
         .cloned();
-    let mut fetch_failed = false;
+    let mut fetch_error = None;
+    let mut fetched_tx = None;
     if fetch && let Some(remote) = &primary_remote {
         let mut tx = repo.start_transaction();
         let result: Result<()> = async {
@@ -287,12 +288,12 @@ async fn inspect_project(
                 },
             )
             .context("prepare fetch")?;
-            let mut fetcher = GitFetch::new(
-                tx.repo_mut(),
-                git_settings.to_subprocess_options(),
-                &import_options,
-            )
-            .context("prepare git fetch")?;
+            let mut subprocess_options = git_settings.to_subprocess_options();
+            subprocess_options
+                .environment
+                .insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+            let mut fetcher = GitFetch::new(tx.repo_mut(), subprocess_options, &import_options)
+                .context("prepare git fetch")?;
             fetcher
                 .fetch(remote, refs, &mut NullGitCallback, None)
                 .with_context(|| format!("fetch {}", remote.as_str()))?;
@@ -300,26 +301,31 @@ async fn inspect_project(
             Ok(())
         }
         .await;
-        if result.is_err() {
-            fetch_failed = true;
-        } else if tx.repo().has_changes() {
-            repo = tx.commit("fetch remote for uberstat").await?;
+        if let Err(error) = result {
+            fetch_error = Some(format!("{error:#}"));
+        } else {
+            // Inspect the imported view in memory. Publishing it would make a
+            // status command alter bookmarks and pollute the operation log.
+            fetched_tx = Some(tx);
         }
     }
+    let status_repo: &dyn Repo = fetched_tx
+        .as_ref()
+        .map_or(repo.as_ref(), |tx| tx.repo() as &dyn Repo);
 
-    let wc_id = repo
+    let wc_id = status_repo
         .view()
         .get_wc_commit_id(workspace.workspace_name())
         .ok_or_else(|| anyhow!("workspace has no working-copy commit"))?
         .clone();
-    let wc_commit = repo
+    let wc_commit = status_repo
         .store()
         .get_commit_async(&wc_id)
         .await
         .context("load working-copy commit")?;
     let parents = wc_commit.parents().await.context("load parent commits")?;
     let parent_tree = wc_commit
-        .parent_tree(repo.as_ref())
+        .parent_tree(status_repo)
         .await
         .context("merge parent trees")?;
 
@@ -371,7 +377,7 @@ async fn inspect_project(
             .intersection(&RevsetExpression::filter(
                 RevsetFilterPredicate::AuthorEmail(StringExpression::exact(email)),
             ));
-    let remote_ids = repo
+    let remote_ids = status_repo
         .view()
         .all_remote_bookmarks()
         .filter(|(symbol, _)| symbol.remote.as_str() != "git")
@@ -379,7 +385,7 @@ async fn inspect_project(
         .collect();
     let unpublished = authored.minus(&RevsetExpression::commits(remote_ids).ancestors());
     let unpublished_ids: Vec<_> = unpublished
-        .evaluate(repo.as_ref())
+        .evaluate(status_repo)
         .context("evaluate unpublished changes")?
         .stream()
         .try_collect()
@@ -390,12 +396,12 @@ async fn inspect_project(
         let nonempty = if id == wc_id {
             !empty
         } else {
-            !repo
+            !status_repo
                 .store()
                 .get_commit_async(&id)
                 .await
                 .context("load unpublished commit")?
-                .is_empty(repo.as_ref())
+                .is_empty(status_repo)
                 .await
                 .context("inspect unpublished commit")?
         };
@@ -404,7 +410,7 @@ async fn inspect_project(
 
     let divergent_changes = authored
         .intersection(&RevsetExpression::divergent())
-        .evaluate(repo.as_ref())
+        .evaluate(status_repo)
         .context("evaluate divergent changes")?
         .stream()
         .try_collect::<Vec<_>>()
@@ -416,7 +422,8 @@ async fn inspect_project(
         .as_ref()
         .into_iter()
         .flat_map(|remote| {
-            repo.view()
+            status_repo
+                .view()
                 .get_remote_bookmark(RemoteRefSymbol {
                     name: RefName::new("main"),
                     remote,
@@ -427,7 +434,8 @@ async fn inspect_project(
         })
         .collect::<Vec<_>>();
     let main_ids = if remote_main_ids.is_empty() {
-        repo.view()
+        status_repo
+            .view()
             .get_local_bookmark(RefName::new("main"))
             .added_ids()
             .cloned()
@@ -442,7 +450,7 @@ async fn inspect_project(
             RevsetExpression::commits(main_ids)
                 .ancestors()
                 .minus(&RevsetExpression::commit(wc_id.clone()).ancestors())
-                .evaluate(repo.as_ref())
+                .evaluate(status_repo)
                 .context("evaluate changes behind main")?
                 .stream()
                 .try_collect::<Vec<_>>()
@@ -463,14 +471,15 @@ async fn inspect_project(
         .filter(|description| !description.is_empty())
         .collect::<Vec<_>>()
         .join(" + ");
-    let mut bookmarks = repo
+    let mut bookmarks = status_repo
         .view()
         .local_bookmarks_for_commit(&wc_id)
         .map(|(bookmark, _)| bookmark.as_str().to_owned())
         .collect::<Vec<_>>();
     for parent in &parents {
         bookmarks.extend(
-            repo.view()
+            status_repo
+                .view()
                 .local_bookmarks_for_commit(parent.id())
                 .map(|(bookmark, _)| bookmark.as_str().to_owned()),
         );
@@ -492,7 +501,7 @@ async fn inspect_project(
         local_changes,
         divergent_changes,
         behind_main,
-        fetch_failed,
+        fetch_error,
         error: None,
     })
 }
@@ -615,7 +624,7 @@ fn render(
             if options.verbose {
                 detail = format!("\x1b[36m{detail}\x1b[0m");
             }
-            if project.conflict || project.divergent_changes > 0 || project.fetch_failed {
+            if project.conflict || project.divergent_changes > 0 || project.fetch_error.is_some() {
                 badges = format!("\x1b[31m{badges}\x1b[0m");
             } else if project.local_changes > 0 || project.behind_main.unwrap_or(0) > 0 {
                 badges = format!("\x1b[33m{badges}\x1b[0m");
@@ -667,6 +676,11 @@ fn render(
                 writeln!(output, "{:name_width$}  {line}", "")?;
             }
         }
+        if options.verbose
+            && let Some(error) = &project.fetch_error
+        {
+            writeln!(output, "{:name_width$}  fetch: {error}", "")?;
+        }
     }
     if !excluded.is_empty() {
         writeln!(output, "Excluded (non-jj) dirs: {}", excluded.join(", "))?;
@@ -704,7 +718,7 @@ fn compact_badges(project: &Project) -> String {
     if project.behind_main.unwrap_or(0) > 0 {
         badges.push(format!("↓{}", project.behind_main.unwrap()));
     }
-    if project.fetch_failed {
+    if project.fetch_error.is_some() {
         badges.push("fetch!".to_owned());
     }
     badges.join(" ")
@@ -744,7 +758,7 @@ fn verbose_badges(project: &Project) -> String {
     if project.behind_main.unwrap_or(0) > 0 {
         badges.push(format!("{} behind main", project.behind_main.unwrap()));
     }
-    if project.fetch_failed {
+    if project.fetch_error.is_some() {
         badges.push("fetch failed".to_owned());
     }
     if badges.is_empty() {
@@ -813,5 +827,20 @@ mod tests {
         let mut project = Project::failed("repo".to_owned(), anyhow!("unused"));
         project.description = "x".repeat(60);
         assert_eq!(compact_summary(&project), "x".repeat(45) + "...");
+    }
+
+    #[test]
+    fn renders_behind_main_and_fetch_failure_badges() {
+        let mut project = Project::failed("repo".to_owned(), anyhow!("unused"));
+        project.behind_main = Some(4);
+        project.fetch_error = Some("offline".to_owned());
+        assert_eq!(compact_badges(&project), "↓4 fetch!");
+        assert_eq!(verbose_badges(&project), "  [4 behind main, fetch failed]");
+    }
+
+    #[test]
+    fn disables_fetch() {
+        let options = parse_args(["--no-fetch".to_owned()]).unwrap();
+        assert!(!options.fetch);
     }
 }
