@@ -11,8 +11,13 @@ use jj_lib::config::{ConfigSource, StackedConfig};
 use jj_lib::default_backend_factories::{
     default_backend_factories, default_working_copy_factories,
 };
+use jj_lib::git::{
+    self, GitFetch, GitFetchRefExpression, GitImportOptions, GitSettings,
+    GitSidebandLineTerminator, GitSubprocessCallback, expand_fetch_refspecs,
+};
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::matchers::{EverythingMatcher, NothingMatcher};
+use jj_lib::ref_name::{RefName, RemoteRefSymbol};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::RepoPath;
 use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
@@ -22,7 +27,7 @@ use jj_lib::working_copy::SnapshotOptions;
 use jj_lib::workspace::Workspace;
 use rayon::prelude::*;
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.0";
 const USAGE: &str = r#"Uberstat: native Jujutsu status across every repository in a workspace.
 
 Usage:
@@ -33,6 +38,7 @@ Options:
   -v, --version    Print version information and exit
   -c, --no-color   Disable ANSI colors
   -f, --no-files   Do not list working-copy changes
+      --no-fetch   Use locally cached remote state without fetching
       --verbose    Show change IDs, bookmarks, and full timestamps
 
 If rootDir is omitted, uberstat uses $UBERSTAT_ROOT.
@@ -43,6 +49,7 @@ struct Options {
     root: Option<PathBuf>,
     color: bool,
     files: bool,
+    fetch: bool,
     verbose: bool,
     help: bool,
     version: bool,
@@ -54,6 +61,7 @@ impl Default for Options {
             root: None,
             color: true,
             files: true,
+            fetch: true,
             verbose: false,
             help: false,
             version: false,
@@ -75,6 +83,8 @@ struct Project {
     diff: Vec<String>,
     local_changes: usize,
     divergent_changes: usize,
+    behind_main: Option<usize>,
+    fetch_failed: bool,
     error: Option<String>,
 }
 
@@ -93,6 +103,8 @@ impl Project {
             diff: vec![],
             local_changes: 0,
             divergent_changes: 0,
+            behind_main: None,
+            fetch_failed: false,
             error: Some(format!("{error:#}")),
         }
     }
@@ -123,7 +135,7 @@ fn run() -> Result<()> {
     })?;
 
     let settings = Arc::new(load_user_settings()?);
-    let (mut projects, excluded) = inspect_workspace(root, settings, options.files)?;
+    let (mut projects, excluded) = inspect_workspace(root, settings, options.files, options.fetch)?;
     projects.sort_by(|left, right| {
         right
             .modified
@@ -142,6 +154,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options> {
             "-v" | "--version" => options.version = true,
             "-c" | "--no-color" => options.color = false,
             "-f" | "--no-files" => options.files = false,
+            "--no-fetch" => options.fetch = false,
             "--verbose" => options.verbose = true,
             _ if arg.starts_with('-') => bail!("unknown option {arg:?}"),
             _ if options.root.is_some() => bail!("only one workspace directory may be provided"),
@@ -184,6 +197,7 @@ fn inspect_workspace(
     root: &Path,
     settings: Arc<UserSettings>,
     include_files: bool,
+    fetch: bool,
 ) -> Result<(Vec<Project>, Vec<String>)> {
     let root = root
         .canonicalize()
@@ -207,8 +221,14 @@ fn inspect_workspace(
     let projects = repositories
         .into_par_iter()
         .map(|(name, path)| {
-            pollster::block_on(inspect_project(&name, &path, &settings, include_files))
-                .unwrap_or_else(|error| Project::failed(name, error))
+            pollster::block_on(inspect_project(
+                &name,
+                &path,
+                &settings,
+                include_files,
+                fetch,
+            ))
+            .unwrap_or_else(|error| Project::failed(name, error))
         })
         .collect();
     Ok((projects, excluded))
@@ -219,19 +239,20 @@ async fn inspect_project(
     path: &Path,
     settings: &UserSettings,
     include_files: bool,
+    fetch: bool,
 ) -> Result<Project> {
     let factories = default_backend_factories();
     let working_copy_factories = default_working_copy_factories();
     let mut workspace = Workspace::load(settings, path, &factories, &working_copy_factories)
         .with_context(|| format!("load jj workspace {}", path.display()))?;
-    let repo = workspace
+    let mut repo = workspace
         .repo_loader()
         .load_at_head()
         .await
         .context("load repository")?;
 
-    // Capture activity before inspecting the filesystem. Unlike the jj CLI,
-    // uberstat's transient snapshot does not create an operation.
+    // Capture activity before fetching so uberstat's own operation doesn't
+    // make every repository appear recently modified.
     let modified = repo
         .operation()
         .metadata()
@@ -240,6 +261,51 @@ async fn inspect_project(
         .to_datetime()
         .ok()
         .map(|time| time.with_timezone(&Local));
+
+    let remotes = git::get_all_remote_names(repo.store()).context("list git remotes")?;
+    let primary_remote = remotes
+        .iter()
+        .find(|remote| remote.as_str() == "origin")
+        .or_else(|| remotes.first())
+        .cloned();
+    let mut fetch_failed = false;
+    if fetch && let Some(remote) = &primary_remote {
+        let mut tx = repo.start_transaction();
+        let result: Result<()> = async {
+            let git_settings = GitSettings::from_settings(settings).context("load git settings")?;
+            let import_options = GitImportOptions {
+                // A status dashboard must not rewrite or abandon local commits.
+                abandon_unreachable_commits: false,
+                record_synthetic_predecessors: git_settings.record_synthetic_predecessors,
+                remote_auto_track_bookmarks: Default::default(),
+            };
+            let refs = expand_fetch_refspecs(
+                remote,
+                GitFetchRefExpression {
+                    bookmark: StringExpression::all(),
+                    tag: StringExpression::none(),
+                },
+            )
+            .context("prepare fetch")?;
+            let mut fetcher = GitFetch::new(
+                tx.repo_mut(),
+                git_settings.to_subprocess_options(),
+                &import_options,
+            )
+            .context("prepare git fetch")?;
+            fetcher
+                .fetch(remote, refs, &mut NullGitCallback, None)
+                .with_context(|| format!("fetch {}", remote.as_str()))?;
+            fetcher.import_refs().await.context("import fetched refs")?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            fetch_failed = true;
+        } else if tx.repo().has_changes() {
+            repo = tx.commit("fetch remote for uberstat").await?;
+        }
+    }
 
     let wc_id = repo
         .view()
@@ -346,6 +412,46 @@ async fn inspect_project(
         .context("read divergent changes")?
         .len();
 
+    let remote_main_ids = primary_remote
+        .as_ref()
+        .into_iter()
+        .flat_map(|remote| {
+            repo.view()
+                .get_remote_bookmark(RemoteRefSymbol {
+                    name: RefName::new("main"),
+                    remote,
+                })
+                .target
+                .added_ids()
+                .cloned()
+        })
+        .collect::<Vec<_>>();
+    let main_ids = if remote_main_ids.is_empty() {
+        repo.view()
+            .get_local_bookmark(RefName::new("main"))
+            .added_ids()
+            .cloned()
+            .collect()
+    } else {
+        remote_main_ids
+    };
+    let behind_main = if main_ids.is_empty() {
+        None
+    } else {
+        Some(
+            RevsetExpression::commits(main_ids)
+                .ancestors()
+                .minus(&RevsetExpression::commit(wc_id.clone()).ancestors())
+                .evaluate(repo.as_ref())
+                .context("evaluate changes behind main")?
+                .stream()
+                .try_collect::<Vec<_>>()
+                .await
+                .context("read changes behind main")?
+                .len(),
+        )
+    };
+
     let parent_ids = parents
         .iter()
         .map(|commit| short_change_id(commit.change_id()))
@@ -385,8 +491,38 @@ async fn inspect_project(
         diff,
         local_changes,
         divergent_changes,
+        behind_main,
+        fetch_failed,
         error: None,
     })
+}
+
+struct NullGitCallback;
+
+impl GitSubprocessCallback for NullGitCallback {
+    fn needs_progress(&self) -> bool {
+        false
+    }
+
+    fn progress(&mut self, _progress: &git::GitProgress) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn local_sideband(
+        &mut self,
+        _message: &[u8],
+        _term: Option<GitSidebandLineTerminator>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn remote_sideband(
+        &mut self,
+        _message: &[u8],
+        _term: Option<GitSidebandLineTerminator>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn base_ignores(repo: &Arc<ReadonlyRepo>) -> Result<Arc<GitIgnoreFile>> {
@@ -479,9 +615,9 @@ fn render(
             if options.verbose {
                 detail = format!("\x1b[36m{detail}\x1b[0m");
             }
-            if project.conflict || project.divergent_changes > 0 {
+            if project.conflict || project.divergent_changes > 0 || project.fetch_failed {
                 badges = format!("\x1b[31m{badges}\x1b[0m");
-            } else if project.local_changes > 0 {
+            } else if project.local_changes > 0 || project.behind_main.unwrap_or(0) > 0 {
                 badges = format!("\x1b[33m{badges}\x1b[0m");
             }
             if options.verbose {
@@ -565,6 +701,12 @@ fn compact_badges(project: &Project) -> String {
     if project.divergent_changes > 0 {
         badges.push(format!("≠{}", project.divergent_changes));
     }
+    if project.behind_main.unwrap_or(0) > 0 {
+        badges.push(format!("↓{}", project.behind_main.unwrap()));
+    }
+    if project.fetch_failed {
+        badges.push("fetch!".to_owned());
+    }
     badges.join(" ")
 }
 
@@ -598,6 +740,12 @@ fn verbose_badges(project: &Project) -> String {
     }
     if project.divergent_changes > 0 {
         badges.push(format!("{} divergent", project.divergent_changes));
+    }
+    if project.behind_main.unwrap_or(0) > 0 {
+        badges.push(format!("{} behind main", project.behind_main.unwrap()));
+    }
+    if project.fetch_failed {
+        badges.push("fetch failed".to_owned());
     }
     if badges.is_empty() {
         String::new()
@@ -656,6 +804,7 @@ mod tests {
         .unwrap();
         assert_eq!(options.root, Some(PathBuf::from("workspace")));
         assert!(!options.color);
+        assert!(options.fetch);
         assert!(options.verbose);
     }
 
